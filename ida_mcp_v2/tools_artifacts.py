@@ -50,8 +50,8 @@ def _verified_digest(path, identity, expected):
 def v2_artifact_list() -> dict[str, Any]:
     """List all committed artifacts, including IDs, byte lengths and hashes.
 
-    The persistent store is independent of IDA workers. The legacy artifact_list
-    tool remains available when clients prefer bounded, paginated listing.
+    The persistent store is independent of IDA workers. Store pages are combined
+    into one complete listing, with no caller pagination parameters.
     """
     store = artifact_store()
     artifacts = {}
@@ -118,3 +118,15 @@ def v2_artifact_read(
         "encoding": "base64",
         "content_base64": base64.b64encode(chunk).decode("ascii"),
     }
+
+
+def artifact_list() -> dict[str, Any]:
+    """Alias for v2_artifact_list with the same complete, unpaginated result."""
+    return v2_artifact_list()
+
+
+def artifact_get(
+    artifact_id: str, offset: int = 0, max_bytes: int = MAX_READ_BYTES
+) -> dict[str, Any]:
+    """Alias for v2_artifact_read with the same bounded, verified base64 result."""
+    return v2_artifact_read(artifact_id=artifact_id, offset=offset, max_bytes=max_bytes)

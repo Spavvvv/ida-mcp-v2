@@ -66,6 +66,8 @@ class StaticAnalysisTests(unittest.TestCase):
                     self.assertEqual(exit_code.exception.code, 0)
                     self.assertIn("8746", output.getvalue())
                     self.assertIn("--artifact-root", output.getvalue())
+                    self.assertIn("--raw-max-bytes", output.getvalue())
+                    self.assertIn("1048576", output.getvalue())
                     self.assertIn("--unsafe", output.getvalue())
         finally:
             sys.meta_path.remove(guard)
@@ -162,29 +164,106 @@ class StaticAnalysisTests(unittest.TestCase):
             expected_root = Path(temporary) / "artifacts"
             upstream_package = SimpleNamespace(idalib_supervisor=upstream)
             with (patch.dict(sys.modules, {"ida_pro_mcp": upstream_package}),
-                  patch.object(server, "_check_upstream"),
+                  patch.object(server, "_check_upstream", return_value="2.0.0"),
+                  patch.object(server, "configure_artifact_inventory"),
                   patch.object(server, "configure_artifact_root") as configure,
                   patch.object(sys, "argv", ["idalib-mcp-v2", "--stdio", "--unsafe",
-                                             "--artifact-root", str(expected_root)])):
+                                             "--artifact-root", str(expected_root), "--raw-max-bytes", "3"])):
                 server.main()
             configure.assert_called_once_with(expected_root)
             self.assertTrue(expected_root.is_dir())
+            raw = Path(temporary) / "raw.bin"
+            raw.write_bytes(bytes(4))
+            with self.assertRaisesRegex(ValueError, "^raw input exceeds max_raw_bytes=3 bytes; input is not truncated$"):
+                upstream.IdalibSupervisor().open_raw(str(raw), "x86_64", 64, "0x0", None)
+            with self.assertRaisesRegex(ValueError, "^raw open requires arch='x86_64' and bits=64$"):
+                upstream.IdalibSupervisor().open_raw(str(raw), "arm64", 64, "0x0", None)
         self.assertEqual(handoff, ["--host", "127.0.0.1", "--port", "8746",
                                    "--max-workers", "4", "--stdio", "--unsafe"])
         self.assertEqual(set(local_tools), {"artifact_get", "artifact_list", "v2_open_raw",
-                                            "v2_artifact_list", "v2_artifact_read", "match_fingerprints"})
+                                            "v2_artifact_list", "v2_artifact_read", "match_fingerprints",
+                                            "v2_build_identity"})
         self.assertTrue(set(local_tools) <= upstream.IDB_MANAGEMENT_TOOLS)
         self.assertIn("ida://artifacts", local_resources)
+        first_page = {"artifacts": [{"name": "sample.bin"}], "next_offset": None}
+        with patch.object(server, "artifact_store", return_value=SimpleNamespace(list=lambda: first_page)):
+            self.assertEqual(local_resources["ida://artifacts"](), first_page)
         self.assertEqual(upstream._handle_resources_read(
             {"params": {"uri": "ida://artifacts"}}), "local")
         self.assertEqual(upstream._handle_resources_read(
             {"params": {"uri": "ida://databases"}}), "stock")
 
+    def test_build_identity_tracks_the_ordered_served_schemas(self):
+        tools = [
+            {"name": "stock_alpha", "inputSchema": {"type": "object", "required": ["database"]}},
+            {"name": "stock_beta", "inputSchema": {"type": "object", "properties": {}}},
+        ]
+        methods = {}
+        worker = object()
+        supervisor = SimpleNamespace(
+            _schema_or_idle_worker=lambda: worker,
+            _worker_build_context=lambda session: {"ida_build": "9.5"},
+        )
+
+        def tools_list(request):
+            self.assertEqual(request["method"], "tools/list")
+            local = [{"name": name, "inputSchema": {"type": "object"}} for name in methods]
+            return {"result": {"tools": tools + local}}
+
+        upstream = SimpleNamespace(
+            mcp=SimpleNamespace(tool=lambda function: methods.update({function.__name__: function}),
+                                tools=SimpleNamespace(methods=methods), resource=lambda uri: lambda fn: fn),
+            IDB_MANAGEMENT_TOOLS=set(), _handle_resources_read=lambda request: None,
+            _require_supervisor=lambda: supervisor, _handle_tools_list=tools_list,
+        )
+        root = TEMP_PARENT / "synthetic-artifacts"
+        server._register_supervisor_tools(upstream, root, "2.0.0")
+        identity = methods["v2_build_identity"]
+        first = identity()
+        self.assertEqual(first, identity())
+        self.assertRegex(first["tool_inventory_sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual((first["ida_pro_mcp_version"], first["ida_build"], first["artifact_root"]),
+                         ("2.0.0", "9.5", str(root)))
+        self.assertEqual(first["python_version"], sys.version.split()[0])
+        self.assertEqual(first["v2_version"], server.__version__)
+        self.assertEqual(first["v2_source_sha256"], server._source_sha256())
+        tools[0]["inputSchema"]["required"].append("extra")
+        schema_changed = identity()
+        self.assertNotEqual(first["tool_inventory_sha256"], schema_changed["tool_inventory_sha256"])
+        tools.reverse()
+        reordered = identity()
+        self.assertNotEqual(reordered["tool_inventory_sha256"], schema_changed["tool_inventory_sha256"])
+        methods["added_tool"] = lambda: None
+        self.assertNotEqual(identity()["tool_inventory_sha256"], reordered["tool_inventory_sha256"])
+
+    def test_source_fingerprint_is_copy_stable_and_covers_module_bytes(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_PARENT) as temporary:
+            root = Path(temporary)
+            first, second = root / "source", root / "copy"
+            first.mkdir()
+            second.mkdir()
+            modules = {"server.py": b"x = 1\n", "__init__.py": b""}
+            for name, data in modules.items():
+                (first / name).write_bytes(data)
+            for name in reversed(modules):
+                (second / name).write_bytes(modules[name])
+                os.utime(second / name, (1_700_000_000, 1_700_000_000))
+            with patch.object(server, "__file__", str(first / "server.py")):
+                fingerprint = server._source_sha256()
+            with patch.object(server, "__file__", str(second / "server.py")):
+                self.assertEqual(server._source_sha256(), fingerprint)
+                (second / "server.py").write_bytes(b"x = 2\n")
+                self.assertNotEqual(server._source_sha256(), fingerprint)
+
     def test_worker_routing_and_explicit_artifact_root(self):
         class UpstreamSupervisor:
             worker_args = ["--unsafe"]
+            inventories = []
 
             def _worker_rpc(self, worker, payload, *, timeout):
+                if payload["method"] == server.BUILD_CONTEXT_METHOD:
+                    self.inventories.append(payload["params"]["tool_inventory_sha256"])
+                    return {"result": {"ida_build": "9.5"}}
                 return payload
 
             def _pick_port(self):
@@ -199,19 +278,21 @@ class StaticAnalysisTests(unittest.TestCase):
                 root = server._artifact_root()
             self.assertEqual(root, Path(temporary) / "ida_mcp_v2" / "artifacts")
             self.assertTrue(root.is_dir())
-            supervisor = server._supervisor_class(upstream, root)()
+            supervisor = server._supervisor_class(upstream, root, raw_max_bytes=1234)()
             with patch.object(server.subprocess, "Popen", return_value=SimpleNamespace(pid=123)) as spawn:
                 supervisor._spawn_worker()
             arguments = spawn.call_args.args[0]
-            self.assertEqual(arguments[-3:], ["--artifact-root", str(root), "--unsafe"])
+            self.assertEqual(arguments[-5:], ["--artifact-root", str(root), "--raw-max-bytes", "1234", "--unsafe"])
         worker = SimpleNamespace(session_id="active")
-        for name in (*server.DATABASE_TOOLS, "idb_save"):
-            request = {"method": "tools/call", "params": {"name": name, "arguments": {"keep": 4}}}
-            forwarded = supervisor._worker_rpc(worker, request)
-            args = forwarded["params"]["arguments"]
-            self.assertEqual(args.get("database"), "active" if name in server.DATABASE_TOOLS else None)
-            self.assertEqual(args["keep"], 4)
-            self.assertNotIn("database", request["params"]["arguments"])
+        with patch.object(server, "_tool_inventory_sha256", return_value="a" * 64):
+            for name in (*server.DATABASE_TOOLS, "idb_save"):
+                request = {"method": "tools/call", "params": {"name": name, "arguments": {"keep": 4}}}
+                forwarded = supervisor._worker_rpc(worker, request)
+                args = forwarded["params"]["arguments"]
+                self.assertEqual(args.get("database"), "active" if name in server.DATABASE_TOOLS else None)
+                self.assertEqual(args["keep"], 4)
+                self.assertNotIn("database", request["params"]["arguments"])
+        self.assertEqual(supervisor.inventories, ["a" * 64])
 
     def test_all_stock_extension_groups_are_enabled(self):
         active = SimpleNamespace(data={"custom"})
@@ -327,7 +408,7 @@ class StaticAnalysisTests(unittest.TestCase):
             worker = SimpleNamespace(idb_open=idb_open, _PUMP=SimpleNamespace(active=False),
                                      MCP_SERVER=SimpleNamespace(registry=SimpleNamespace(methods=methods)))
             with patch.dict(sys.modules, {"ida_pro_mcp": SimpleNamespace(idalib_session_manager=manager)}):
-                tools_raw.install_raw_open(worker)
+                tools_raw.install_raw_open(worker, max_raw_bytes=2)
             with patch.object(tools_raw, "_verify_mapping", lambda data, base, entry: {
                 "start": hex(base)
             }):
@@ -336,6 +417,10 @@ class StaticAnalysisTests(unittest.TestCase):
             self.assertEqual(opened["session"]["session_id"], "test-raw")
             self.assertEqual(calls, [(str(staged), False, "-Tbinary -pmetapc -b14000000")])
             self.assertIs(manager.idapro.open_database, original)
+            staged.write_bytes(data + b"\x00")
+            with self.assertRaisesRegex(ValueError, "^raw input exceeds max_raw_bytes=2 bytes; input is not truncated$"):
+                methods[tools_raw.RAW_OPEN_METHOD](str(staged), "refused", 0, None, hashlib.sha256(data).hexdigest())
+            self.assertEqual(len(calls), 1)
 
     def test_define_function_idempotence_on_existing_heads(self):
         functions = {}
@@ -543,6 +628,25 @@ class ArtifactTests(unittest.TestCase):
         retry = self.store.publish("three.jsonl", self.produce, provenance=self.provenance)
         self.assertEqual(retry["status"], "skipped")
 
+    def test_publication_records_the_served_inventory_and_preserves_it_on_retry(self):
+        tools = [{"name": "example", "inputSchema": {"type": "object"}}]
+        upstream = SimpleNamespace(_handle_tools_list=lambda request: {"result": {"tools": tools}})
+        inventory = server._tool_inventory_sha256(upstream)
+        with (patch.object(tools_export, "_configured_artifact_root", self.root),
+              patch.object(tools_export, "_artifact_inventory", lambda: server._tool_inventory_sha256(upstream))):
+            store = tools_export.artifact_store()
+            receipt = store.publish("result.jsonl", self.produce, provenance=self.provenance)
+            on_disk = json.loads((self.root / "result.jsonl" / "manifest.json").read_bytes())
+            self.assertEqual(on_disk["tool_inventory_sha256"], inventory)
+            self.assertEqual(receipt["tool_inventory_sha256"], inventory)
+            self.assertEqual(tools_artifacts.v2_artifact_read("result.jsonl")["tool_inventory_sha256"], inventory)
+            tools.append({"name": "another", "inputSchema": {"type": "object"}})
+            retry = store.publish("result.jsonl", self.produce, provenance=self.provenance)
+            self.assertEqual((retry["status"], retry["tool_inventory_sha256"]), ("skipped", inventory))
+            second = store.publish("another.jsonl", self.produce, provenance=self.provenance)
+            self.assertEqual(second["tool_inventory_sha256"], server._tool_inventory_sha256(upstream))
+            self.assertNotEqual(second["tool_inventory_sha256"], inventory)
+
     def test_republish_ignores_changed_provenance_and_reads_legacy_manifest(self):
         original = self.store.publish("result.jsonl", self.produce, provenance=self.provenance)
         manifest = self.root / "result.jsonl" / "manifest.json"
@@ -636,11 +740,16 @@ class ArtifactTests(unittest.TestCase):
         with patch.dict(os.environ, {"IDA_MCP_V2_ARTIFACT_ROOT": str(self.root)}):
             self.store.publish("sample-1.bin", produce, provenance={})
             self.assertEqual(tools_artifacts.v2_artifact_list()["artifacts"][0]["artifact_id"], "sample-1.bin")
+            self.assertEqual(tools_artifacts.artifact_list(), tools_artifacts.v2_artifact_list())
+            self.assertEqual(inspect.signature(tools_artifacts.artifact_get),
+                             inspect.signature(tools_artifacts.v2_artifact_read))
             for invalid in ("../x", "a\\b", "C:x", "a:stream", "LPT1.txt", "tail."):
                 with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                     tools_artifacts.v2_artifact_read(invalid)
             pages = [tools_artifacts.v2_artifact_read("sample-1.bin", offset)
                      for offset in (0, 16384, 32768)]
+            self.assertEqual(pages, [tools_artifacts.artifact_get(artifact_id="sample-1.bin", offset=offset)
+                                     for offset in (0, 16384, 32768)])
             self.assertEqual([p["offset"] for p in pages], [0, 16384, 32768])
             self.assertEqual([p["next_offset"] for p in pages], [16384, 32768, None])
             self.assertEqual([p["total_bytes"] for p in pages], [40000] * 3)
@@ -696,14 +805,17 @@ class ArtifactTests(unittest.TestCase):
 
         def worker_main():
             self.assertIn("--unsafe", sys.argv)
+            context = mcp.registry.methods[server.BUILD_CONTEXT_METHOD]
+            self.assertEqual(context(tool_inventory_sha256="b" * 64), {"ida_build": "9.5"})
             page = tools_sweep.disasm_range("db", 0, 2)
             self.assertEqual((page["bytes"], page["insn_rows"]), (2, 2))
             sweep = tools_sweep.sweep_range("db", 0, 2, "sweep.jsonl")
             self.assertEqual((sweep["rows"], sweep["insn_rows"]), (2, 2))
+            self.assertEqual(sweep["tool_inventory_sha256"], "b" * 64)
             annotations = tools_annot.export_annotations("db", "annotations.json")
             self.assertEqual(annotations["names"], 1)
 
-        mcp = SimpleNamespace(registry=SimpleNamespace(dispatch=lambda *args: None))
+        mcp = SimpleNamespace(registry=SimpleNamespace(dispatch=lambda *args: None, methods={}))
         worker = SimpleNamespace(MCP_SERVER=mcp, main=worker_main)
         modules = {
             "ida_pro_mcp": SimpleNamespace(idalib_server=worker),
@@ -716,7 +828,7 @@ class ArtifactTests(unittest.TestCase):
                                           tag_remove=lambda line: line),
             "ida_ida": SimpleNamespace(inf_get_min_ea=lambda: 0, inf_get_max_ea=lambda: 2),
             "ida_funcs": SimpleNamespace(get_func=lambda *args: None),
-            "idaapi": SimpleNamespace(),
+            "idaapi": SimpleNamespace(get_kernel_version=lambda: "9.5"),
             "idautils": SimpleNamespace(Names=get_names, Segments=lambda: [], XrefsFrom=lambda *args: []),
             "idc": SimpleNamespace(get_type=lambda ea: None),
         }
@@ -739,10 +851,13 @@ class ArtifactTests(unittest.TestCase):
                           patch.object(server, "configure_artifact_root") as configure,
                           patch.object(server, "session_provenance", return_value={}),
                           patch.object(registry, "register"),
-                          patch.object(tools_raw, "install_raw_open"),
+                          patch.object(tools_raw, "install_raw_open") as install_raw,
+                          patch.object(tools_export, "_artifact_inventory", None),
                           patch.dict(os.environ, {tools_export.ARTIFACT_ROOT_ENV: str(self.root)})):
-                        server._worker_main(["--port", "4321", "--artifact-root", str(self.root), "--unsafe"])
+                        server._worker_main(["--port", "4321", "--artifact-root", str(self.root),
+                                             "--raw-max-bytes", "1234", "--unsafe"])
                         configure.assert_called_once_with(self.root)
+                        install_raw.assert_called_once_with(worker, 1234)
                 finally:
                     os.dup2(old_out, 1, inheritable=inherit_out)
                     os.dup2(old_err, 2, inheritable=inherit_err)

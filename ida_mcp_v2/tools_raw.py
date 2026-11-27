@@ -1,22 +1,58 @@
 """Load and verify private raw-image snapshots through the IDALib manager."""
 
 import hashlib
+import os
 from pathlib import Path
 from unittest.mock import patch
 
-from .tools_sweep import MAX_SWEEP_BYTES, _address
+from .tools_sweep import _address
 
 
 RAW_OPEN_METHOD = "ida_mcp_v2/open_raw"
+DEFAULT_MAX_RAW_BYTES = 1 << 20
 RAW_ADDRESS_LIMIT = 1 << 36
 RAW_PROCESSOR = "metapc"
+
+
+def validate_raw_limit(max_raw_bytes: int) -> int:
+    if type(max_raw_bytes) is not int or max_raw_bytes <= 0:
+        raise ValueError("max_raw_bytes must be a positive integer")
+    return max_raw_bytes
+
+
+def _validate_raw_size(size: int, max_raw_bytes: int) -> None:
+    if size > max_raw_bytes:
+        raise ValueError(
+            f"raw input exceeds max_raw_bytes={max_raw_bytes} bytes; input is not truncated"
+        )
+
+
+def read_raw_bytes(path: str | Path, max_raw_bytes: int = DEFAULT_MAX_RAW_BYTES) -> bytes:
+    """Read the complete input within the cap, rejecting observed concurrent changes."""
+    validate_raw_limit(max_raw_bytes)
+    with Path(path).open("rb") as source:
+        before = os.fstat(source.fileno())
+        _validate_raw_size(before.st_size, max_raw_bytes)
+        data = bytearray()
+        # A small fixed read size also supports caps larger than a platform read() count.
+        while len(data) <= max_raw_bytes:
+            block = source.read(min(65536, max_raw_bytes + 1 - len(data)))
+            if not block:
+                break
+            data.extend(block)
+        after = os.fstat(source.fileno())
+    _validate_raw_size(max(len(data), after.st_size), max_raw_bytes)
+    if (before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns or
+            len(data) != after.st_size):
+        raise ValueError("raw input changed while being read")
+    return bytes(data)
 
 
 def raw_request(path: str, arch: str, bits: int, base: str, entry: str | None) -> tuple[Path, int, int | None]:
     if not isinstance(path, str) or not path.strip() or "\x00" in path:
         raise ValueError("path must be a nonempty file path")
     if arch != "x86_64" or type(bits) is not int or bits != 64:
-        raise ValueError("raw open supports arch='x86_64' and bits=64")
+        raise ValueError("raw open requires arch='x86_64' and bits=64")
     base_ea = _address(base, "base")
     if base_ea % 16 or base_ea >= RAW_ADDRESS_LIMIT:
         raise ValueError("base must be 16-byte aligned and below 2^36")
@@ -26,9 +62,14 @@ def raw_request(path: str, arch: str, bits: int, base: str, entry: str | None) -
     return Path(path).resolve(strict=True), base_ea, entry_ea
 
 
-def validate_raw_extent(data: bytes, base: int, entry: int | None) -> None:
-    if not 1 <= len(data) <= MAX_SWEEP_BYTES or base + len(data) > RAW_ADDRESS_LIMIT:
-        raise ValueError("raw input must contain 1 byte to 1 MiB and end at or below 2^36")
+def validate_raw_extent(data: bytes, base: int, entry: int | None,
+                        max_raw_bytes: int = DEFAULT_MAX_RAW_BYTES) -> None:
+    validate_raw_limit(max_raw_bytes)
+    _validate_raw_size(len(data), max_raw_bytes)
+    if not data:
+        raise ValueError("raw input must contain at least 1 byte")
+    if base + len(data) > RAW_ADDRESS_LIMIT:
+        raise ValueError("raw mapping must end at or below 2^36")
     if entry is not None and not base <= entry < base + len(data):
         raise ValueError("entry must be an absolute address within the raw mapping")
 
@@ -74,8 +115,9 @@ def _verify_mapping(data: bytes, base: int, entry: int | None) -> dict:
     return raw_mapping(len(data), base, entry)
 
 
-def install_raw_open(worker) -> None:
+def install_raw_open(worker, max_raw_bytes: int = DEFAULT_MAX_RAW_BYTES) -> None:
     """Install a worker RPC that is separate from public MCP tools."""
+    validate_raw_limit(max_raw_bytes)
     from ida_pro_mcp import idalib_session_manager
 
     def open_raw(input_path: str, session_id: str, base: int, entry: int | None, sha256: str) -> dict:
@@ -85,9 +127,8 @@ def install_raw_open(worker) -> None:
             )
 
         staged = Path(input_path)
-        with staged.open("rb") as source:
-            data = source.read(MAX_SWEEP_BYTES + 1)
-        validate_raw_extent(data, base, entry)
+        data = read_raw_bytes(staged, max_raw_bytes)
+        validate_raw_extent(data, base, entry, max_raw_bytes)
         if hashlib.sha256(data).hexdigest() != sha256:
             raise RuntimeError("raw staging SHA-256 changed before open")
 

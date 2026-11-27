@@ -7,22 +7,27 @@ import json
 import logging
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
 import tempfile
 import uuid
 
-from .tools_artifacts import v2_artifact_list, v2_artifact_read
+from . import __version__
+from .tools_artifacts import artifact_get, artifact_list, v2_artifact_list, v2_artifact_read
 from .tools_export import (
-    ARTIFACT_ROOT_ENV, ArtifactStore, artifact_get, artifact_list, configure_artifact_root,
+    ARTIFACT_ROOT_ENV, ArtifactStore, artifact_store, configure_artifact_inventory, configure_artifact_root,
 )
-from .tools_raw import RAW_OPEN_METHOD, raw_mapping, raw_request, validate_raw_extent
-from .tools_sweep import MAX_SWEEP_BYTES
+from .tools_raw import (
+    DEFAULT_MAX_RAW_BYTES, RAW_OPEN_METHOD, raw_mapping, raw_request, read_raw_bytes, validate_raw_extent,
+    validate_raw_limit,
+)
 from .worker_gate import SCRIPT_TOOLS, WorkerBusyError, require_script_slot_available, worker_slot
 
 
 ARTIFACT_TOOLS = (artifact_get, artifact_list, v2_artifact_list, v2_artifact_read)
+BUILD_CONTEXT_METHOD = "ida_mcp_v2/build_context"
 DATABASE_TOOLS = frozenset({
     "disasm_range", "sweep_range", "export_annotations", "import_annotations",
     "export_fingerprints", "run_analysis", "v2_define_code_range", "v2_define_func_range",
@@ -30,16 +35,44 @@ DATABASE_TOOLS = frozenset({
 })
 
 
-def _check_upstream() -> None:
+def _check_upstream() -> str:
     try:
         installed = metadata.version("ida-pro-mcp")
     except metadata.PackageNotFoundError:
         raise SystemExit("Install ida-pro-mcp 2.0.0 in the IDALib Python environment.") from None
     if installed != "2.0.0":
         raise SystemExit(f"ida-mcp-v2 requires ida-pro-mcp 2.0.0. Found {installed}.")
+    return installed
 
 
-def _supervisor_class(upstream, artifact_root=None):
+def _tool_inventory_sha256(upstream) -> str:
+    """Hash the public tool order and the canonical JSON of each served input schema."""
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    tools = upstream._handle_tools_list(request)["result"]["tools"]
+
+    def canonical_json(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+    inventory = [
+        (tool["name"], hashlib.sha256(canonical_json(tool["inputSchema"])).hexdigest())
+        for tool in tools
+    ]
+    return hashlib.sha256(canonical_json(inventory)).hexdigest()
+
+
+def _source_sha256() -> str:
+    root = Path(__file__).resolve().parent
+    sources = sorted(root.rglob("*.py"), key=lambda path: path.relative_to(root).as_posix())
+    digest = hashlib.sha256()
+    for path in sources:
+        # Length-prefix both fields to preserve the boundaries between modules.
+        for field in (path.relative_to(root).as_posix().encode("utf-8"), path.read_bytes()):
+            digest.update(len(field).to_bytes(8, "big"))
+            digest.update(field)
+    return digest.hexdigest()
+
+
+def _supervisor_class(upstream, artifact_root=None, raw_max_bytes=DEFAULT_MAX_RAW_BYTES):
     class ExtensionSupervisor(upstream.IdalibSupervisor):
         """Launch the extension worker while retaining upstream lifecycle and routing."""
 
@@ -63,7 +96,19 @@ def _supervisor_class(upstream, artifact_root=None):
                 arguments = dict(params.get("arguments") or {})
                 arguments.setdefault("database", worker.session_id)
                 payload = {**payload, "params": {**params, "arguments": arguments}}
+                digest = _tool_inventory_sha256(upstream)
+                if getattr(worker, "_v2_tool_inventory_sha256", None) != digest:
+                    self._worker_build_context(worker, tool_inventory_sha256=digest)
+                    worker._v2_tool_inventory_sha256 = digest
             return super()._worker_rpc(worker, payload, timeout=timeout)
+
+        def _worker_build_context(self, worker, **params):
+            response = self._worker_rpc(worker, {
+                "jsonrpc": "2.0", "id": 1, "method": BUILD_CONTEXT_METHOD, "params": params,
+            })
+            if "error" in response:
+                raise RuntimeError(f"Worker build context failed: {response['error']['message']}")
+            return response["result"]
 
         def _allocate_worker_locked(self):
             if self._opening_raw and self.max_workers > 0:
@@ -77,9 +122,8 @@ def _supervisor_class(upstream, artifact_root=None):
             source, base_ea, entry_ea = raw_request(path, arch, bits, base, entry)
             if not source.is_file():
                 raise ValueError("path must name a regular raw input file")
-            with source.open("rb") as input_file:
-                data = input_file.read(MAX_SWEEP_BYTES + 1)
-            validate_raw_extent(data, base_ea, entry_ea)
+            data = read_raw_bytes(source, raw_max_bytes)
+            validate_raw_extent(data, base_ea, entry_ea, raw_max_bytes)
             digest = hashlib.sha256(data).hexdigest()
             stage = Path(tempfile.mkdtemp(prefix="ida-mcp-v2-raw-")).resolve()
             staged = stage / "input.bin"
@@ -135,7 +179,7 @@ def _supervisor_class(upstream, artifact_root=None):
             root = artifact_root if artifact_root is not None else _artifact_root()
             process = subprocess.Popen(
                 [sys.executable, "-m", "ida_mcp_v2.server", "_worker", "--port", str(port),
-                 "--artifact-root", str(root), *self.worker_args],
+                 "--artifact-root", str(root), "--raw-max-bytes", str(raw_max_bytes), *self.worker_args],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
@@ -159,15 +203,33 @@ def _supervisor_class(upstream, artifact_root=None):
     return ExtensionSupervisor
 
 
-def _register_supervisor_tools(upstream) -> None:
+def _register_supervisor_tools(upstream, root: Path, upstream_version: str) -> None:
     from .tools_fingerprints import match_fingerprints
+
+    source_sha256 = _source_sha256()
 
     def v2_open_raw(path: str, arch: str = "x86_64", bits: int = 64,
                     base: str = "0x0", entry: str | None = None) -> dict:
         """Open a fresh raw x86-64 snapshot and return its verified byte mapping."""
         return upstream._require_supervisor().open_raw(path, arch, bits, base, entry)
 
-    functions = (*ARTIFACT_TOOLS, match_fingerprints, v2_open_raw)
+    def v2_build_identity() -> dict:
+        """Identify the served tools, package sources, runtime and artifact root."""
+        supervisor = upstream._require_supervisor()
+        inventory = _tool_inventory_sha256(upstream)
+        worker = supervisor._schema_or_idle_worker()
+        build = supervisor._worker_build_context(worker)
+        return {
+            "tool_inventory_sha256": inventory,
+            "ida_pro_mcp_version": upstream_version,
+            "v2_version": __version__,
+            "v2_source_sha256": source_sha256,
+            "ida_build": build["ida_build"],
+            "python_version": platform.python_version(),
+            "artifact_root": str(root),
+        }
+
+    functions = (*ARTIFACT_TOOLS, match_fingerprints, v2_open_raw, v2_build_identity)
     for function in functions:
         upstream.mcp.tool(function)
     management_names = {function.__name__ for function in functions}
@@ -178,7 +240,7 @@ def _register_supervisor_tools(upstream) -> None:
     @upstream.mcp.resource("ida://artifacts")
     def artifacts_resource() -> dict:
         """Show the first page of saved analysis artifacts."""
-        return artifact_list()
+        return artifact_store().list()
 
     original = upstream._handle_resources_read
 
@@ -273,11 +335,41 @@ def _guard_worker_stdout() -> int:
     return transport
 
 
+def _add_raw_limit_argument(parser: argparse.ArgumentParser) -> None:
+    def positive_bytes(value: str) -> int:
+        try:
+            return validate_raw_limit(int(value, 10))
+        except ValueError:
+            raise argparse.ArgumentTypeError("expected a positive integer byte count") from None
+
+    parser.add_argument("--raw-max-bytes", type=positive_bytes, default=DEFAULT_MAX_RAW_BYTES,
+                        help=f"Maximum raw image size in bytes (default {DEFAULT_MAX_RAW_BYTES})")
+
+
+def _install_worker_build_context(worker_mcp, ida_build: str) -> None:
+    inventory_sha256 = None
+
+    def inventory() -> str:
+        if inventory_sha256 is None:
+            raise RuntimeError("The supervisor has not supplied its tool inventory digest.")
+        return inventory_sha256
+
+    def build_context(tool_inventory_sha256: str | None = None) -> dict:
+        nonlocal inventory_sha256
+        if tool_inventory_sha256 is not None:
+            inventory_sha256 = tool_inventory_sha256
+        return {"ida_build": ida_build}
+
+    configure_artifact_inventory(inventory)
+    worker_mcp.registry.methods[BUILD_CONTEXT_METHOD] = build_context
+
+
 def _worker_main(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(description="Internal IDAlib extension worker")
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--artifact-root", type=Path)
+    _add_raw_limit_argument(parser)
     parser.add_argument("--unsafe", action="store_true", help="Keep the full stock tool surface (the v2 default)")
     args = parser.parse_args(argv)
     _check_upstream()
@@ -288,11 +380,13 @@ def _worker_main(argv: list[str]) -> None:
         configure_artifact_root(_artifact_root(args.artifact_root))
         # idalib_server imports idapro first to initialize IDALib before IDA modules.
         from ida_pro_mcp import idalib_server
+        import idaapi
         from .registry import register
         from .tools_raw import install_raw_open
 
         register(idalib_server)
-        install_raw_open(idalib_server)
+        install_raw_open(idalib_server, args.raw_max_bytes)
+        _install_worker_build_context(idalib_server.MCP_SERVER, idaapi.get_kernel_version())
         _enable_worker_extensions(idalib_server.MCP_SERVER)
         _coordinate_worker_tools(idalib_server.MCP_SERVER)
         # Keep this supervisor's private workers out of the stock discovery pool.
@@ -319,6 +413,7 @@ def main() -> None:
     parser.add_argument("--verbose", "-v", action="store_true")
     parser.add_argument("--unsafe", action="store_true", help="Keep the full stock tool surface (the v2 default)")
     parser.add_argument("--artifact-root", type=Path, help="Absolute local directory for durable artifacts")
+    _add_raw_limit_argument(parser)
     parser.add_argument("--max-workers", type=int, default=4)
     parser.add_argument("input_path", nargs="?", help="Optional database to open on startup")
     args = parser.parse_args(argv)
@@ -326,7 +421,7 @@ def main() -> None:
         parser.error("--port must be between 1 and 65535")
     if args.max_workers < 0:
         parser.error("--max-workers must be non-negative")
-    _check_upstream()
+    upstream_version = _check_upstream()
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
     try:
         root = _artifact_root(args.artifact_root)
@@ -335,8 +430,9 @@ def main() -> None:
     from ida_pro_mcp import idalib_supervisor
 
     configure_artifact_root(root)
-    _register_supervisor_tools(idalib_supervisor)
-    idalib_supervisor.IdalibSupervisor = _supervisor_class(idalib_supervisor, root)
+    configure_artifact_inventory(lambda: _tool_inventory_sha256(idalib_supervisor))
+    _register_supervisor_tools(idalib_supervisor, root, upstream_version)
+    idalib_supervisor.IdalibSupervisor = _supervisor_class(idalib_supervisor, root, args.raw_max_bytes)
 
     sys.argv = [
         sys.argv[0], "--host", args.host, "--port", str(args.port),

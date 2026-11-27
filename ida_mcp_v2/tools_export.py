@@ -32,6 +32,7 @@ _STORE_LOCK = ".store-lock"
 _FILE_OPEN_FLAGS = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
 _LOGGER = logging.getLogger(__name__)
 _configured_artifact_root: Path | None = None
+_artifact_inventory: Callable[[], str] | None = None
 _ARTIFACT_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,94}[A-Za-z0-9_-])?\Z")
 _DEVICE_NAME = re.compile(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\Z", re.IGNORECASE)
 _SHA256 = re.compile(r"[a-f0-9]{64}\Z")
@@ -41,6 +42,7 @@ _RESERVED_FIELDS = {
     "artifact_bytes",
     "provenance",
     "schema_version",
+    "tool_inventory_sha256",
     "status",
     "offset",
     "next_offset",
@@ -162,7 +164,7 @@ def _sync_directory(path: Path) -> None:
 class ArtifactStore:
     """An artifact root whose public entries contain a payload and its manifest."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, tool_inventory: Callable[[], str] | None = None):
         root = Path(root)
         if (
             not root.is_absolute()
@@ -181,6 +183,7 @@ class ArtifactStore:
         except FileExistsError:
             pass
         self._root_info = _require_directory(self.root)
+        self._tool_inventory = tool_inventory
         self._prepare_root()
 
     def _check_root(self) -> None:
@@ -329,6 +332,11 @@ class ArtifactStore:
         name = _validate_name(name)
         if not isinstance(provenance, dict):
             raise ValueError("Provenance must be a JSON object.")
+        inventory_sha256 = self._tool_inventory() if self._tool_inventory is not None else None
+        if self._tool_inventory is not None and (
+            not isinstance(inventory_sha256, str) or not _SHA256.fullmatch(inventory_sha256)
+        ):
+            raise ValueError("Tool inventory must be a lowercase SHA-256 digest.")
         self._prepare_root()
         with self._staging_directory(name) as temporary:
             stage = temporary / "complete"
@@ -356,6 +364,8 @@ class ArtifactStore:
                 "provenance": provenance,
                 "schema_version": MANIFEST_SCHEMA_VERSION,
             }
+            if inventory_sha256 is not None:
+                metadata["tool_inventory_sha256"] = inventory_sha256
             encoded = json.dumps(metadata, sort_keys=True, allow_nan=False, separators=(",", ":")).encode("ascii")
             if len(encoded) > MAX_MANIFEST_BYTES:
                 raise ValueError("The artifact manifest exceeds the size limit.")
@@ -389,6 +399,10 @@ class ArtifactStore:
             or not isinstance(data.get("sha256"), str)
             or not _SHA256.fullmatch(data["sha256"])
             or not isinstance(data.get("provenance"), dict)
+            or ("tool_inventory_sha256" in data and (
+                not isinstance(data["tool_inventory_sha256"], str)
+                or not _SHA256.fullmatch(data["tool_inventory_sha256"])
+            ))
         ):
             raise ValueError("The artifact manifest is invalid.")
         return data
@@ -474,21 +488,17 @@ def configure_artifact_root(root: Path) -> None:
     _configured_artifact_root = Path(root)
 
 
+def configure_artifact_inventory(tool_inventory: Callable[[], str]) -> None:
+    """Supply the digest of the public tool inventory for new manifests."""
+    global _artifact_inventory
+    _artifact_inventory = tool_inventory
+
+
 def artifact_store() -> ArtifactStore:
     """Use the artifact root configured by the server launcher."""
     if _configured_artifact_root is not None:
-        return ArtifactStore(_configured_artifact_root)
+        return ArtifactStore(_configured_artifact_root, tool_inventory=_artifact_inventory)
     root = os.environ.get(ARTIFACT_ROOT_ENV)
     if not root:
         raise ValueError(f"Set {ARTIFACT_ROOT_ENV} to an absolute local directory.")
-    return ArtifactStore(Path(root))
-
-
-def artifact_get(name: str, offset: int = 0, limit: int = DEFAULT_CHUNK_BYTES) -> dict[str, Any]:
-    """Read an artifact manifest and a base64 chunk. Use next_offset to continue, or limit=0 for metadata only."""
-    return artifact_store().get(name, offset=offset, limit=limit)
-
-
-def artifact_list(offset: int = 0, limit: int = DEFAULT_LIST_LIMIT) -> dict[str, Any]:
-    """List published artifact names, file sizes, and SHA-256 digests. Pass next_offset to get the next page."""
-    return artifact_store().list(offset=offset, limit=limit)
+    return ArtifactStore(Path(root), tool_inventory=_artifact_inventory)

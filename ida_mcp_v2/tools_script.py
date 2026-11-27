@@ -16,6 +16,7 @@ import uuid
 
 from .tools_artifacts import safe_artifact_name
 from .tools_export import artifact_store
+from .worker_gate import worker_slot
 
 
 MAX_SCRIPT_BYTES = 1 << 20
@@ -89,6 +90,7 @@ def _result(value):
     return {"type": type(value).__name__, "repr": reprlib.repr(value)[:512]}
 
 
+@worker_slot(exclusive=True)
 def _execute(database, function, timeout_s, name, provenance):
     store = artifact_store()
     if os.path.lexists(store.root / name):

@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 from importlib import metadata
+import json
 import logging
 import os
 from pathlib import Path
@@ -18,12 +19,14 @@ from .tools_export import (
 )
 from .tools_raw import RAW_OPEN_METHOD, raw_mapping, raw_request, validate_raw_extent
 from .tools_sweep import MAX_SWEEP_BYTES
+from .worker_gate import SCRIPT_TOOLS, WorkerBusyError, require_script_slot_available, worker_slot
 
 
 ARTIFACT_TOOLS = (artifact_get, artifact_list, v2_artifact_list, v2_artifact_read)
 DATABASE_TOOLS = frozenset({
-    "disasm_range", "sweep_range", "export_annotations", "v2_define_code_range",
-    "v2_define_func_range", "v2_run_script", "v2_py_eval",
+    "disasm_range", "sweep_range", "export_annotations", "import_annotations",
+    "export_fingerprints", "run_analysis", "v2_define_code_range", "v2_define_func_range",
+    *SCRIPT_TOOLS,
 })
 
 
@@ -157,12 +160,14 @@ def _supervisor_class(upstream, artifact_root=None):
 
 
 def _register_supervisor_tools(upstream) -> None:
+    from .tools_fingerprints import match_fingerprints
+
     def v2_open_raw(path: str, arch: str = "x86_64", bits: int = 64,
                     base: str = "0x0", entry: str | None = None) -> dict:
         """Open a fresh raw x86-64 snapshot and return its verified byte mapping."""
         return upstream._require_supervisor().open_raw(path, arch, bits, base, entry)
 
-    functions = (*ARTIFACT_TOOLS, v2_open_raw)
+    functions = (*ARTIFACT_TOOLS, match_fingerprints, v2_open_raw)
     for function in functions:
         upstream.mcp.tool(function)
     management_names = {function.__name__ for function in functions}
@@ -199,6 +204,47 @@ def _enable_worker_extensions(worker_mcp) -> None:
             extensions.data = previous
 
     worker_mcp.registry.dispatch = full_dispatch
+
+
+def _coordinate_worker_tools(worker_mcp) -> None:
+    """Gate worker tool requests before upstream dispatch, including stock tools."""
+    dispatch = worker_mcp.registry.dispatch
+
+    def coordinated_dispatch(request):
+        if not isinstance(request, dict):
+            try:
+                request = json.loads(request)
+            except (TypeError, ValueError):
+                return dispatch(request)
+        if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
+            return dispatch(request)
+        method = request.get("method")
+        if method not in ("tools/call", "resources/read", RAW_OPEN_METHOD):
+            return dispatch(request)
+
+        params = request.get("params")
+        name = params.get("name") if isinstance(params, dict) else None
+        if isinstance(params, list) and params:
+            name = params[0]
+        # Scripts reserve the exclusive slot on the IDA thread itself, so it
+        # remains held until FD restoration even if the caller disconnects.
+        try:
+            if method == "tools/call" and isinstance(name, str) and name in SCRIPT_TOOLS:
+                require_script_slot_available()
+                return dispatch(request)
+            with worker_slot():
+                return dispatch(request)
+        except WorkerBusyError as exc:
+            if "id" not in request:
+                return None
+            response = {"jsonrpc": "2.0", "id": request["id"]}
+            if method == "tools/call":
+                return {**response, "result": {
+                    "content": [{"type": "text", "text": str(exc)}], "isError": True,
+                }}
+            return {**response, "error": {"code": -32000, "message": str(exc)}}
+
+    worker_mcp.registry.dispatch = coordinated_dispatch
 
 
 def _artifact_root(path: Path | None = None) -> Path:
@@ -248,6 +294,7 @@ def _worker_main(argv: list[str]) -> None:
         register(idalib_server)
         install_raw_open(idalib_server)
         _enable_worker_extensions(idalib_server.MCP_SERVER)
+        _coordinate_worker_tools(idalib_server.MCP_SERVER)
         # Keep this supervisor's private workers out of the stock discovery pool.
         idalib_server._register_in_discovery = lambda host, port, input_path: None
         sys.argv = [sys.argv[0], "--host", "127.0.0.1", "--port", str(args.port), "--unsafe"]

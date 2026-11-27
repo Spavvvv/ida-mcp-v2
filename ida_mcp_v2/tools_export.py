@@ -415,6 +415,29 @@ class ArtifactStore:
             "content_base64": base64.b64encode(chunk).decode("ascii"),
         }
 
+    @contextmanager
+    def open_verified(self, name: str) -> Iterator[tuple[dict[str, Any], BinaryIO]]:
+        """Read a committed payload from the same descriptor used to verify it."""
+        name = _validate_name(name)
+        self._check_root()
+        metadata = self._metadata(name)
+        with _open_member(self.root / name / "payload") as payload:
+            before = os.fstat(payload.fileno())
+            if before.st_size != metadata["artifact_bytes"]:
+                raise ValueError("Artifact length differs from its manifest.")
+            if _sha256_stream(payload) != metadata["sha256"]:
+                raise ValueError("Artifact digest mismatch.")
+            payload.seek(0)
+            yield metadata, payload
+            after = os.fstat(payload.fileno())
+            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                raise ValueError("Artifact payload changed while reading.")
+
+    def read_json(self, name: str) -> Any:
+        """Read the JSON document in a verified artifact."""
+        with self.open_verified(name) as (_, payload):
+            return json.load(payload)
+
     def list(self, *, offset: int = 0, limit: int = DEFAULT_LIST_LIMIT) -> dict[str, Any]:
         """List a page of artifact entries and report invalid entries on that page."""
         _validate_page(offset, limit, MAX_LIST_LIMIT)

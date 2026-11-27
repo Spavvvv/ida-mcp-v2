@@ -1,6 +1,7 @@
 """Host-only checks for registration, argument validation and artifact storage."""
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from importlib.abc import MetaPathFinder
 import importlib
 import importlib.metadata
@@ -13,7 +14,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from threading import RLock
+from threading import Event, RLock, local
 import time
 from types import SimpleNamespace
 import unittest
@@ -110,7 +111,8 @@ class StaticAnalysisTests(unittest.TestCase):
             self.assertEqual(events, ["session", "sync"])
         self.assertEqual(set(methods) - stock.keys(), {
             "disasm_range", "sweep_range", "export_annotations", "v2_define_code_range",
-            "v2_define_func_range", "v2_run_script", "v2_py_eval",
+            "v2_define_func_range", "v2_run_script", "v2_py_eval", "export_fingerprints",
+            "import_annotations", "run_analysis",
         })
         self.assertTrue(all(methods[name] is function for name, function in stock.items()))
         self.assertEqual(tuple(inspect.signature(methods["sweep_range"]).parameters),
@@ -170,7 +172,7 @@ class StaticAnalysisTests(unittest.TestCase):
         self.assertEqual(handoff, ["--host", "127.0.0.1", "--port", "8746",
                                    "--max-workers", "4", "--stdio", "--unsafe"])
         self.assertEqual(set(local_tools), {"artifact_get", "artifact_list", "v2_open_raw",
-                                            "v2_artifact_list", "v2_artifact_read"})
+                                            "v2_artifact_list", "v2_artifact_read", "match_fingerprints"})
         self.assertTrue(set(local_tools) <= upstream.IDB_MANAGEMENT_TOOLS)
         self.assertIn("ida://artifacts", local_resources)
         self.assertEqual(upstream._handle_resources_read(
@@ -507,7 +509,8 @@ class StaticAnalysisTests(unittest.TestCase):
         result = json.loads(stream.getvalue())
         self.assertEqual(result["annotations"], rows)
         self.assertEqual(result["provenance"], provenance)
-        self.assertEqual(counts, {"rows": 2, "names": 1, "comments": 1, "types": 1, "xrefs": 1})
+        self.assertEqual(counts, {"rows": 2, "names": 1, "comments": 1, "types": 1, "xrefs": 1,
+                                  "functions": 0, "data_items": 0, "stack_variables": 0})
 
 
 class ArtifactTests(unittest.TestCase):
@@ -647,6 +650,17 @@ class ArtifactTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "digest mismatch"):
                 tools_artifacts.v2_artifact_read("sample-1.bin")
 
+    def test_verified_artifact_read_refuses_same_size_tamper(self):
+        def produce_json(stream):
+            stream.write(b'{"row":1}')
+            return {}
+
+        self.store.publish("input.json", produce_json, provenance=self.provenance)
+        self.assertEqual(self.store.read_json("input.json"), {"row": 1})
+        (self.root / "input.json" / "payload").write_bytes(b'{"row":2}')
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            self.store.read_json("input.json")
+
     def test_stdout_guard_restores_descriptors_after_error(self):
         prior_stdout, prior_stderr = sys.stdout, sys.stderr
         prior_fds = [os.fstat(fd) for fd in (1, 2)]
@@ -701,6 +715,7 @@ class ArtifactTests(unittest.TestCase):
             "ida_lines": SimpleNamespace(GENDSM_FORCE_CODE=1, generate_disasm_line=lambda *args: "nop",
                                           tag_remove=lambda line: line),
             "ida_ida": SimpleNamespace(inf_get_min_ea=lambda: 0, inf_get_max_ea=lambda: 2),
+            "ida_funcs": SimpleNamespace(get_func=lambda *args: None),
             "idaapi": SimpleNamespace(),
             "idautils": SimpleNamespace(Names=get_names, Segments=lambda: [], XrefsFrom=lambda *args: []),
             "idc": SimpleNamespace(get_type=lambda ea: None),
@@ -739,6 +754,101 @@ class ArtifactTests(unittest.TestCase):
         finally:
             for fd in (read_fd, old_out, old_err):
                 os.close(fd)
+
+    def test_script_fd1_is_exclusive_and_transport_pipe_stays_json(self):
+        script_started, finish_script = Event(), Event()
+        script = self.root / "concurrent_script.py"
+        script.write_text(
+            "import os\nfrom _round3c_test_events import started, finish\n"
+            "for index in range(32):\n"
+            "    os.write(1, ('script-%02d\\n' % index).encode('ascii'))\n"
+            "    if index == 0:\n"
+            "        started.set()\n"
+            "        if not finish.wait(5):\n"
+            "            raise RuntimeError('concurrency test timed out')\n",
+            encoding="utf-8",
+        )
+        methods = {}
+
+        def dispatch(request):
+            response = {"jsonrpc": "2.0", "id": request["id"]}
+            if request["method"] == "ping":
+                return {**response, "result": {}}
+            params = request["params"]
+            body = methods[params["name"]](**params["arguments"])
+            return {**response, "result": {"structuredContent": body, "isError": False}}
+
+        def disassemble(*args, **kwargs):
+            os.write(1, b"native-disasm\n")
+            return {"insn_rows": 1}
+
+        mcp = SimpleNamespace(tools=SimpleNamespace(methods=methods), registry=SimpleNamespace(dispatch=dispatch),
+                              _enabled_extensions=local(), _extensions_registry={})
+        worker = SimpleNamespace(_PUMP=SimpleNamespace(active=False),
+                                 idb_list=lambda: {"sessions": [{"session_id": "db"}]})
+        api = SimpleNamespace(MCP_SERVER=mcp, idasync=lambda f: f,
+                              tool=lambda f: methods.update({f.__name__: f}))
+        modules = {"ida_pro_mcp": SimpleNamespace(ida_mcp=api), "ida_pro_mcp.ida_mcp": api,
+                   "ida_pro_mcp.ida_mcp.api_core": SimpleNamespace(invalidate_strings_cache=lambda: None),
+                   "_round3c_test_events": SimpleNamespace(started=script_started, finish=finish_script)}
+
+        def call(transport, request_id, name=None, **arguments):
+            request = {"jsonrpc": "2.0", "id": request_id, "method": "tools/call" if name else "ping"}
+            if name:
+                request["params"] = {"name": name, "arguments": arguments}
+            response = mcp.registry.dispatch(json.dumps(request).encode("utf-8"))
+            os.write(transport, json.dumps(response).encode("utf-8") + b"\n")
+            return response["result"]
+
+        sys.stdout.flush()
+        sys.stderr.flush()
+        read_fd, write_fd = os.pipe()
+        old_out, old_err = os.dup(1), os.dup(2)
+        inherit_out, inherit_err = os.get_inheritable(1), os.get_inheritable(2)
+        try:
+            with tempfile.TemporaryFile(dir=self.root) as diagnostics:
+                os.dup2(diagnostics.fileno(), 2)
+                os.dup2(write_fd, 1)
+                try:
+                    with (patch.object(sys, "stdout", sys.stdout), patch.object(sys, "__stdout__", sys.__stdout__),
+                          patch.dict(sys.modules, modules), patch.object(tools_sweep, "disasm_range", disassemble),
+                          patch.object(tools_script, "artifact_store", return_value=self.store)):
+                        transport = server._guard_worker_stdout()
+                        try:
+                            registry.register(worker)
+                            server._enable_worker_extensions(mcp)
+                            server._coordinate_worker_tools(mcp)
+                            with ThreadPoolExecutor(max_workers=2) as executor:
+                                running = executor.submit(call, transport, 1, "v2_run_script", database="db",
+                                                          script_path=str(script), out_path="concurrent.log")
+                                try:
+                                    self.assertTrue(script_started.wait(5), "script never captured fd 1")
+                                    concurrent = executor.submit(call, transport, 2, "disasm_range", database="db",
+                                                                 start=0, end=1).result(timeout=5)
+                                    self.assertTrue(concurrent["isError"])
+                                    self.assertIn("BUSY:", concurrent["content"][0]["text"])
+                                    self.assertEqual(call(transport, 3), {})
+                                finally:
+                                    finish_script.set()
+                                receipt = running.result(timeout=5)["structuredContent"]
+                            self.assertEqual(receipt["exit_code"], 0)
+                            page = call(transport, 4, "disasm_range", database="db", start=0, end=1)
+                            self.assertEqual(page["structuredContent"], {"insn_rows": 1})
+                        finally:
+                            os.close(transport)
+                finally:
+                    os.dup2(old_out, 1, inheritable=inherit_out)
+                    os.dup2(old_err, 2, inheritable=inherit_err)
+                diagnostics.seek(0)
+                self.assertIn(b"native-disasm", diagnostics.read())
+        finally:
+            for fd in (write_fd, old_out, old_err):
+                os.close(fd)
+            with os.fdopen(read_fd, "rb") as wire:
+                responses = [json.loads(line) for line in wire]
+        self.assertEqual([response["id"] for response in responses], [2, 3, 1, 4])
+        with self.store.open_verified("concurrent.log") as (_, payload):
+            self.assertEqual(payload.read().splitlines(), [b"script-%02d" % i for i in range(32)])
 
     def test_sweep_local_deadline_discards_partial_artifact(self):
         modules = {"ida_pro_mcp.ida_mcp.sync": SimpleNamespace(_get_tool_timeout_seconds=lambda: 2)}
@@ -813,6 +923,12 @@ class ArtifactTests(unittest.TestCase):
                 tools_export.ArtifactStore(link)
         finally:
             link.rmdir() if os.name == "nt" else link.unlink()
+
+
+def load_tests(loader, tests, pattern):
+    for module in ("test_fingerprints", "test_annotations", "test_analysis"):
+        tests.addTests(loader.loadTestsFromModule(importlib.import_module(module)))
+    return tests
 
 
 if __name__ == "__main__":

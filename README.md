@@ -57,17 +57,51 @@ Use the `session_id` returned by stock `idb_open`, or `database` from `v2_open_r
 | `v2_artifact_read(artifact_id, offset=0, max_bytes=16384)` | Returns a base64 chunk, offset, next offset, total bytes and complete SHA-256. Follow `next_offset` until null and concatenate decoded chunks. |
 | `sweep_range(database, start, end, out_path, format="jsonl", data=None)` | Exports up to 1 MiB of linear decode rows. Pass `data=[{start, end}]` to keep each declared half-open span as a single DATA row. Returns row counts, digest and input provenance. |
 | `disasm_range(database, start, end, page_bytes=128, data=None)` | Returns complete rows and a `next_start` cursor. Reuse `end` and omit completed DATA spans when continuing. The byte target is 1 to 4,096. Oversized DATA rows retain their address and size and set `bytes_omitted`. |
-| `export_annotations(database, out_path)` | Exports names, address comments, type declarations and outgoing xrefs with provenance and SHA-256. |
+| `export_annotations(database, out_path)` | Publishes an input-digest-bound bundle of names, address comments, type declarations, main function bounds, data-item kinds, stack names and outgoing xrefs. |
+| `import_annotations(database, artifact_id=None, path=None, conflict="error", dry_run=False)` | Imports a published artifact or worker-local JSON bundle for the same input SHA-256. Returns per-field status and totals. |
+| `export_fingerprints(database, out_path, start=None, end=None)` | Publishes JSONL with one row per function whose entry is in range. The default range is the whole database. |
+| `match_fingerprints(artifact_a, artifact_b, out_path)` | Compares two published fingerprint artifacts on the supervisor and publishes a JSONL ledger with counts for both sides. No database handle is needed. |
+| `run_analysis(database, start=None, end=None, wait=True, timeout_s=120)` | Schedules IDA analysis for mapped parts of the range and optionally drains the range's queues. Returns before and after counts, deadline status and the exact settings used. |
 | `artifact_get(name, offset=0, limit=8192)` | Legacy receipt and chunk retrieval. Use `limit=0` for metadata. The maximum raw page is 12,288 bytes. |
 | `artifact_list(offset=0, limit=25)` | Legacy paginated artifact listing. Its first page is also available at `ida://artifacts`. |
 
-Script calls return an exit code, execution status, stream sizes, and the byte count and SHA-256 of the captured log. The log contains stdout followed by stderr, with a 128 MiB publication cap and an explicit truncation indicator. Python and file descriptor writes are redirected while the script runs. Deadlines are cooperative for in-process Python. A blocking IDA or native call can delay timeout reporting until control returns to Python. Script and IDB edits performed before failure or timeout can persist in the worker.
+Script calls return an exit code, execution status, stream sizes, and the byte count and SHA-256 of the captured log. The log contains stdout followed by stderr, with a 128 MiB publication cap and an explicit truncation indicator. Python and file descriptor writes are redirected while the script runs. Script execution is exclusive in its worker. Concurrent tool requests in that worker receive `BUSY` and can be retried. Other workers and supervisor-local artifact tools remain available. Deadlines are cooperative for in-process Python. A blocking IDA or native call can delay timeout reporting until control returns to Python. Script and IDB edits performed before failure or timeout can persist in the worker.
 
 `out_path` is a portable basename such as `range-1000.jsonl`. Committed files live at `<artifact-root>\<artifact-id>\payload` with a `manifest.json` beside the payload. An existing script log name is rejected before execution when already present. Supply a new basename or omit `out_path` for an automatic name.
 
+### Compare fingerprint artifacts
+
+Export one artifact per build. Each row combines the current function name, entry and main end address with its chunks, raw SHA-256, masked-byte SHA-256, canonical mnemonic-sequence SHA-256, basic-block count, resolved callees and IDA-recognized string references. Raw hashes cover concatenated chunks in address order. Masking uses checked x86 and x64 operand layouts for common immediate, displacement and branch fields. Rows with unavailable bytes or unverified encodings report their coverage in `raw_complete`, `mask_complete` and `mask_limitations`.
+
+```text
+export_fingerprints(database="build-a", out_path="build-a.jsonl", start="0x140001000", end="0x140004000")
+export_fingerprints(database="build-b", out_path="build-b.jsonl")
+match_fingerprints(artifact_a="build-a.jsonl", artifact_b="build-b.jsonl", out_path="build-matches.jsonl")
+```
+
+The matcher verifies both artifact payloads and tries complete masked hashes, mnemonic hashes and exact current names in that order. Hash comparisons are scoped to matching processors and bitness. Matches require a unique pair and agreement with any stronger collision candidates. Ambiguous ledger rows list candidates. Counts `ambiguous` and `unmatched` describe artifact A, and the `_b` counters describe artifact B. Matches are heuristic.
+
+### Review and apply annotations
+
+```text
+export_annotations(database="db-reviewed", out_path="review.json")
+import_annotations(database="db-copy", artifact_id="review.json", conflict="overwrite", dry_run=True)
+import_annotations(database="db-copy", artifact_id="review.json", conflict="overwrite")
+```
+
+Supply exactly one of `artifact_id` and `path`. The importer accepts v1 and v2 bundles. Addresses are absolute and the stored input SHA-256 must match. `error` blocks writes on preflight conflicts or malformed records. `skip` applies eligible fields and preserves differing existing values. `overwrite` attempts to update differing values. In a dry run, `applied` means eligible for application. On a write, a setter must pass IDA readback to report `applied`. Individual writes can persist if a later setter fails. Xrefs are exported for review. Stack renames require existing frame members. Data-item kinds and declared types are captured, with referenced type libraries and auxiliary string or custom item metadata outside the bundle. Export reports unavailable frame and data APIs in `unavailable`.
+
+### Analyze a raw or normal database
+
+```text
+run_analysis(database="raw-session", start="0x1000", end="0x3000", wait=True, timeout_s=120)
+```
+
+Omit both bounds to use the database extent. IDA queues `AU_CODE` for unknown intervals and `AU_USED` for reanalysis within the mapped parts of that extent. The receipt reports the existing `AF` and `AF2` flags, the temporary enable settings, the queue state and whether each count completed within the budget. Counts cover function entries and outgoing xrefs from defined heads in the range, including flow xrefs. `wait=False` queues work for a later explicit waiting call in headless mode. Both enable flags are restored before return. A native analysis step can overrun the cooperative deadline. IDA may follow dependencies beyond the requested range.
+
 ## Pinned stock inventory
 
-The table enumerates the stock registrations in `c133c3853faa111a9b00ee615c013b720d0c4acd`. The worker contains 90 stock registrations and seven extension tools. The supervisor presents 91 stock tool names and all 12 entries above. It serves `idb_open` and `idb_list` itself and adds `idb_close`. These counts are derived from the pinned source. The installed VM manifest remains to be captured. [Pinned upstream source](https://github.com/mrexodia/ida-pro-mcp/tree/c133c3853faa111a9b00ee615c013b720d0c4acd/src/ida_pro_mcp)
+The table enumerates the stock registrations in `c133c3853faa111a9b00ee615c013b720d0c4acd`. The worker contains 90 stock registrations and 10 extension tools. The supervisor presents 91 stock tool names and all 16 entries above. It serves `idb_open` and `idb_list` itself and adds `idb_close`. These counts are derived from the pinned source and extension registrations. [Pinned upstream source](https://github.com/mrexodia/ida-pro-mcp/tree/c133c3853faa111a9b00ee615c013b720d0c4acd/src/ida_pro_mcp)
 
 | Stock module | Tool names |
 | --- | --- |

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ida-mcp-v2"
+version = "0.1.0"
+description = "IDAlib static analysis and evidence export extension"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["ida-pro-mcp==2.0.0; python_version >= '3.11'"]
+
+[project.scripts]
+idalib-mcp-v2 = "ida_mcp_v2.server:main"
+
+[tool.setuptools.packages.find]
+include = ["ida_mcp_v2"]

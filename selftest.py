@@ -395,7 +395,7 @@ class StaticAnalysisTests(unittest.TestCase):
                         "start": hex(base), "end": hex(base + 2), "base": hex(base), "size": 2,
                         "arch": "x86_64", "processor": "metapc", "bits": 64,
                         "segment_count": 1, "entry": None,
-                    }}}
+                    }, "loader_invoked": True}}
 
                 def assert_unpublished(self, session_id, staged):
                     if session_id in self.sessions or staged.read_bytes() != source.read_bytes():

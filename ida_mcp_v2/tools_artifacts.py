@@ -1,7 +1,6 @@
 """Worker-independent, bounded retrieval of durable analysis artifacts."""
 
 import base64
-from functools import lru_cache
 import os
 from typing import Any
 
@@ -32,8 +31,13 @@ def _file_identity(stat):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-@lru_cache(maxsize=128)
 def _verified_digest(path, identity, expected):
+    """Rehash on every read.
+
+    A cache keyed on stat identity is not safe on Windows: `st_ctime_ns` is the creation time, so a payload
+    rewritten in place at the same size and with its modification time restored keeps the identity and would be
+    served under the old digest. Reading costs one pass; trusting a stale digest costs the evidence.
+    """
     with _open_member(path) as payload:
         if _file_identity(os.fstat(payload.fileno())) != identity:
             raise ValueError("Artifact changed before verification.")

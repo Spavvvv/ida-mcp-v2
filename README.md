@@ -1,39 +1,3 @@
-# ida-mcp-v2
-
-An **extension package** for [ida-pro-mcp](https://github.com/mrexodia/ida-pro-mcp) 2.0.0 (the IDAlib / headless
-variant) that adds the capabilities a byte-exact reverse-engineering workflow needs:
-
-| Tool | What it does |
-|---|---|
-| `v2_open_raw` | open a headerless code image (arch, bitness, base, entry) and verify the resulting mapping before publishing a session |
-| `disasm_range` | byte-paged disassembly with whole-row guarantees and a byte cursor |
-| `sweep_range` | linear sweep of a byte range to a JSONL artifact on the host; returns counts, a SHA-256 and a provenance header |
-| `v2_define_code_range` / `v2_define_func_range` | bulk code and function definition with per-item status |
-| `v2_run_script` / `v2_py_eval` | run IDAPython inside the worker with stdout/stderr captured to a file (never to the JSON-RPC transport) |
-| `v2_artifact_list` / `v2_artifact_read` | enumerate and read artifacts back in chunks |
-| `export_annotations` | dump names, comments and types as JSON |
-
-Artifacts are written atomically as `<artifact-root>/<name>/{payload,manifest.json}`; the manifest carries the
-input digest, IDA build, architecture, bitness, base, range and session so an inventory can be checked by a second
-decoder rather than trusted.
-
-## Design notes
-
-- The server subclasses the installed supervisor so its **own worker** (a separate process) carries the extension
-  tools; the installed package is never modified.
-- **No pip required**: the installer copies the package into the venv's `site-packages` and the server runs as
-  `python -m ida_mcp_v2 --stdio`. Rollback is deleting one directory.
-- Stdout belongs to the transport: the worker moves fd 1 to a reserved duplicate and points `sys.stdout` at stderr.
-- `selftest.py` runs without IDA installed (30 checks) and exercises argument validation, the artifact store, the
-  digest chain, atomic publish, case-collision refusal and the stdout guard.
-
-## Compatibility
-
-Pinned to `ida-pro-mcp==2.0.0` and verified against IDA Professional 9.5 (idalib, Python 3.13 on Windows).
-The server refuses to start against a different upstream version.
-
----
-
 # IDALib MCP v2
 
 This package extends the pinned `ida-pro-mcp` 2.0.0 supervisor. It uses the existing Python and IDALib installation on the VM. Each database opened through v2 gets an owned headless worker. The workers retain every stock tool, including the stock Python and debugger extension groups.
@@ -43,7 +7,7 @@ This package extends the pinned `ida-pro-mcp` 2.0.0 supervisor. It uses the exis
 Run the following from this source directory on the VM. The installer copies only the `ida_mcp_v2` package into a separate directory. The stock venv, stock command and client entry stay available during use and rollback. The steps use no pip, wheels or new venv.
 
 ```powershell
-$Tools = '<TOOLS_DIR>'
+$Tools = 'C:\Users\Soappp\Desktop\ShellcodePack_RE\tools'
 Set-Location -LiteralPath (Join-Path $Tools 'ida_mcp_v2')
 & .\install_v2.ps1 -StockVenv (Join-Path $Tools 'ida-mcp-venv2') `
     -Destination (Join-Path $Tools 'ida-mcp-v2-copy')
@@ -62,10 +26,10 @@ Use `--artifact-root` to select an absolute local artifact directory. The launch
 
 ```json
 {
-  "command": "<TOOLS_DIR>\\ida-mcp-venv2\\Scripts\\python.exe",
-  "args": ["-B", "-m", "ida_mcp_v2", "--stdio", "--unsafe", "--artifact-root", "<TOOLS_DIR>\\ida-mcp-v2-artifacts"],
+  "command": "C:\\Users\\Soappp\\Desktop\\ShellcodePack_RE\\tools\\ida-mcp-venv2\\Scripts\\python.exe",
+  "args": ["-B", "-m", "ida_mcp_v2", "--stdio", "--unsafe", "--artifact-root", "C:\\Users\\Soappp\\Desktop\\ShellcodePack_RE\\tools\\ida-mcp-v2-artifacts"],
   "env": {
-    "PYTHONPATH": "<TOOLS_DIR>\\ida-mcp-v2-copy"
+    "PYTHONPATH": "C:\\Users\\Soappp\\Desktop\\ShellcodePack_RE\\tools\\ida-mcp-v2-copy"
   }
 }
 ```

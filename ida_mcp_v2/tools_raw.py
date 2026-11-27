@@ -97,9 +97,12 @@ def install_raw_open(worker) -> None:
         original = idapro.open_database
         loader_args = f"-Tbinary -p{RAW_PROCESSOR} -b{base // 16:x}"
 
+        invoked = []
+
         def open_database(path, run_auto_analysis):
             if Path(path) != staged or run_auto_analysis:
                 raise RuntimeError("raw loader received a different input or analysis mode")
+            invoked.append(Path(path))
             try:
                 return original(path, run_auto_analysis, loader_args)
             except TypeError as exc:
@@ -109,8 +112,23 @@ def install_raw_open(worker) -> None:
         # Adapt only its one open, keeping activation and worker lifecycle upstream.
         with patch.object(idapro, "open_database", open_database):
             opened = worker.idb_open(input_path, False, False, False, 600, session_id)
+        # The patch cannot prove the loader ran if the manager calls a copy bound at import time.
+        # Require the wrapper to have been invoked; a raw session opened without it is not a raw session.
+        if not invoked:
+            raise RuntimeError("raw loader was not invoked: the manager called a different open_database")
         if not opened.get("success") or opened.get("session", {}).get("session_id") != session_id:
             raise RuntimeError(opened.get("error", "IDALib did not open the staged session"))
-        return {"session": opened["session"], "mapping": _verify_mapping(data, base, entry)}
+        try:
+            mapping = _verify_mapping(data, base, entry)
+        except BaseException:
+            # Never leave a half-verified session published to the supervisor.
+            close = getattr(worker, "idb_close", None)
+            if callable(close):
+                try:
+                    close(session_id, False)
+                except Exception:
+                    pass
+            raise
+        return {"session": opened["session"], "mapping": mapping, "loader_invoked": True}
 
     worker.MCP_SERVER.registry.methods[RAW_OPEN_METHOD] = open_raw

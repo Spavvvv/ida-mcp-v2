@@ -200,7 +200,15 @@ def v2_define_code_range(database: str, start: str, end: str, dry_run: bool = Fa
         else:
             result["underlying_changed_bytes"] = changed
             result["new_code_bytes"] = new_code
-        result["applied_bytes"] = result["new_code_bytes"]
+        # `new_code_bytes` counts bytes recognised as code after the apply over the whole plan, which
+        # includes planned items that failed or were never reached. `applied_bytes` must count only the
+        # items we actually created, or a partial run over-reports what changed.
+        applied = 0
+        for row_item, plan_item in zip(result["items"], plan["items"]):
+            if row_item.get("status") == "applied":
+                applied += int(plan_item["size"])
+        result["applied_bytes"] = applied
+        result["applied_bytes_source"] = "sum of items with status=applied"
     return result
 
 

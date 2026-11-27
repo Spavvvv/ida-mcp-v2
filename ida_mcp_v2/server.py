@@ -96,6 +96,10 @@ def _supervisor_class(upstream, artifact_root=None):
                     raise RuntimeError(f"Raw open rejected by IDALib: {response['error']['message']}")
                 opened = response["result"]
                 mapping = opened["mapping"]
+                # The worker proves the binary loader was invoked; without that proof the mapping checks
+                # could be grading a default load that merely happens to sit at the requested base.
+                if opened.get("loader_invoked") is not True:
+                    raise RuntimeError("Worker did not confirm the raw loader was invoked")
                 if (opened["session"]["session_id"] != session_id or
                         mapping != raw_mapping(len(data), base_ea, entry_ea)):
                     raise RuntimeError("Worker did not return the requested verified raw mapping")
@@ -121,7 +125,7 @@ def _supervisor_class(upstream, artifact_root=None):
 
             return {"database": session_id, "mapping": mapping, "mode": "headless",
                     "sha256": digest, "input_path": str(source), "staged_path": str(staged),
-                    "run_auto_analysis": False}
+                    "run_auto_analysis": False, "loader_invoked": True}
 
         def _spawn_worker(self):
             port = self._pick_port()
